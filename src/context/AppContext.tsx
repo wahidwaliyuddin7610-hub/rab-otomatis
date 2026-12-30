@@ -63,7 +63,7 @@ interface AppContextValue {
   deleteAhspItem: (id: string) => void;
   commitImportedAhsp: (items: AhspItem[]) => void;
   // PDF Takeoff
-  setPdfDocumentMeta: (meta: PdfDocumentMeta | null) => void;
+  setPdfDocumentMeta: (meta: PdfDocumentMeta | null, clearOldTakeoff?: boolean) => void;
   setPageDiscipline: (pageNumber: number, discipline: DisciplineTag) => void;
   setPageCalibration: (pageNumber: number, calibration: PageCalibration) => void;
   addOrUpdatePdfMeasurement: (measurement: PdfMeasurement) => void;
@@ -244,8 +244,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showToast(`${items.length} item AHSP berhasil di-import ke Database Master.`, 'success');
   };
 
-  const setPdfDocumentMeta = (meta: PdfDocumentMeta | null) => {
-    setState((prev) => touch(prev, { pdfDocumentMeta: meta }));
+  const setPdfDocumentMeta = (meta: PdfDocumentMeta | null, clearOldTakeoff = false) => {
+    setState((prev) =>
+      touch(prev, {
+        pdfDocumentMeta: meta,
+        ...(clearOldTakeoff
+          ? {
+              pdfMeasurements: [],
+              pdfTableCandidates: [],
+            }
+          : {}),
+      })
+    );
   };
 
   const setPageDiscipline = (pageNumber: number, discipline: DisciplineTag) => {

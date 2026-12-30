@@ -11,8 +11,10 @@ import {
   Lock,
   Move,
   Pentagon,
+  Plus,
   Ruler,
   ScanText,
+  Sparkles,
   Spline,
   Trash2,
   Upload,
@@ -34,6 +36,13 @@ import {
   polylineLengthMeters,
 } from '../utils/calculations';
 import { formatNumber, parseCsvRows, uid } from '../utils/format';
+import {
+  autoReadPdfPageDimensions,
+  buildAutoCalibrationLine,
+  PDF_RENDER_SCALE,
+  type DetectedDimensionItem,
+  type PageAutoReadResult,
+} from '../utils/pdfDimensionReader';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -233,6 +242,7 @@ export const PdfTakeoffPage: React.FC = () => {
     updatePdfTableCandidate,
     deletePdfTableCandidate,
     commitCandidateToVolume,
+    addVolumeItem,
     showToast,
   } = useApp();
 
@@ -260,6 +270,13 @@ export const PdfTakeoffPage: React.FC = () => {
   // Form for finishing measurement
   const [measLabel, setMeasLabel] = useState('');
   const [measAhspCode, setMeasAhspCode] = useState(state.ahsp_coefficients[0]?.code ?? '');
+
+  // Auto dimension reader state
+  const [autoResults, setAutoResults] = useState<Record<number, PageAutoReadResult>>({});
+  const [isAutoReading, setIsAutoReading] = useState(false);
+  const [showAutoBadges, setShowAutoBadges] = useState(true);
+  const [highlightedDimId, setHighlightedDimId] = useState<string | null>(null);
+  const [quickScaleRatio, setQuickScaleRatio] = useState<number>(100);
 
   // pdf.js doc ref
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -303,7 +320,7 @@ export const PdfTakeoffPage: React.FC = () => {
       let cancelled = false;
       pdfDoc.getPage(Math.min(selectedPdfPage, pdfDoc.numPages)).then((page) => {
         if (cancelled) return;
-        const viewport = page.getViewport({ scale: 1.35 });
+        const viewport = page.getViewport({ scale: PDF_RENDER_SCALE });
         canvas.width = Math.round(viewport.width);
         canvas.height = Math.round(viewport.height);
         setCanvasSize({ w: canvas.width, h: canvas.height });
@@ -325,13 +342,58 @@ export const PdfTakeoffPage: React.FC = () => {
     }
   }, [pdfDoc, selectedPdfPage]);
 
+  // Run automatic dimension & scale reading for a given pdf.js page
+  const runAutoReadPage = async (doc: pdfjsLib.PDFDocumentProxy, pageNumber: number, silent = false) => {
+    setIsAutoReading(true);
+    try {
+      const page = await doc.getPage(Math.min(pageNumber, doc.numPages));
+      const viewport = page.getViewport({ scale: PDF_RENDER_SCALE });
+      const res = await autoReadPdfPageDimensions(page, PDF_RENDER_SCALE);
+      setAutoResults((prev) => ({ ...prev, [pageNumber]: res }));
+
+      // Automatically apply detected scale if present (or 1:100 fallback when page has no calibration yet)
+      if (res.detectedScale) {
+        setQuickScaleRatio(res.detectedScale.ratio);
+        setPageCalibration(
+          pageNumber,
+          buildAutoCalibrationLine(res.detectedScale.ratio, viewport.width, viewport.height)
+        );
+      } else if (!state.pdfDocumentMeta?.pages[pageNumber]?.calibration) {
+        setQuickScaleRatio(100);
+        setPageCalibration(
+          pageNumber,
+          buildAutoCalibrationLine(100, viewport.width, viewport.height)
+        );
+      }
+
+      if (!silent) {
+        if (res.isLikelyScanned) {
+          showToast(
+            'PDF ini kemungkinan hasil scan gambar sehingga teks dimensi tidak terbaca. Anda tetap bisa memilih Skala Preset (1:50/1:100) atau upload CSV/JSON.',
+            'warning'
+          );
+        } else {
+          showToast(
+            `Berhasil membaca ${res.areas.length} luas ruangan & ${res.lengths.length} dimensi panjang dari Hal. ${pageNumber}${res.detectedScale ? ` (Skala ${res.detectedScale.label})` : ''}.`,
+            'success'
+          );
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      if (!silent) showToast('Gagal membaca dimensi otomatis dari PDF.', 'error');
+    } finally {
+      setIsAutoReading(false);
+    }
+  };
+
   // Switch mode syncs default tool cleanly
   useEffect(() => {
     setDraftPoints([]);
     setCalibPending(null);
     if (mode === 'counter') setTool('counter');
     else if (mode === 'measure') {
-      setTool(currentPageMeta.calibration ? 'polyline' : 'calibrate');
+      setTool('pan');
     } else {
       setTool('pan');
     }
@@ -347,6 +409,49 @@ export const PdfTakeoffPage: React.FC = () => {
     [state.pdfTableCandidates, selectedPdfPage]
   );
 
+  const currentAuto = autoResults[selectedPdfPage] ?? null;
+
+  const handleApplyPresetScale = (ratio: number) => {
+    setQuickScaleRatio(ratio);
+    setPageCalibration(selectedPdfPage, buildAutoCalibrationLine(ratio, canvasSize.w, canvasSize.h));
+  };
+
+  const handleSaveDetectedToVolume = (item: DetectedDimensionItem, status: VolumeStatus = 'Draft') => {
+    const defaultAhsp =
+      item.kind === 'area' ? 'A.4.4.3.35' : 'A.4.1.1.35';
+    addVolumeItem({
+      label: item.label,
+      category: currentPageMeta.discipline,
+      unit: item.unit,
+      volume: item.value,
+      source: 'PDF',
+      status,
+      ahspCode: defaultAhsp,
+      pdfPageNumber: selectedPdfPage,
+      pdfDiscipline: currentPageMeta.discipline,
+      formulaDetail: `Baca Otomatis PDF Hal. ${selectedPdfPage} (${item.rawText})`,
+    });
+  };
+
+  const handleSaveAllAreasToVolume = () => {
+    if (!currentAuto || currentAuto.areas.length === 0) return;
+    currentAuto.areas.forEach((area) => {
+      addVolumeItem({
+        label: area.label,
+        category: currentPageMeta.discipline,
+        unit: 'm2',
+        volume: area.value,
+        source: 'PDF',
+        status: 'Draft',
+        ahspCode: 'A.4.4.3.35',
+        pdfPageNumber: selectedPdfPage,
+        pdfDiscipline: currentPageMeta.discipline,
+        formulaDetail: `Baca Otomatis PDF Hal. ${selectedPdfPage} (${area.rawText})`,
+      });
+    });
+    showToast(`${currentAuto.areas.length} luas ruangan ditambahkan ke Kalkulator Volume.`, 'success');
+  };
+
   const handleUploadPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -356,27 +461,46 @@ export const PdfTakeoffPage: React.FC = () => {
       const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
 
       const pages: PdfDocumentMeta['pages'] = {};
+      const initialAuto: Record<number, PageAutoReadResult> = {};
+
       for (let i = 1; i <= doc.numPages; i++) {
+        const page = await doc.getPage(i);
+        const vp = page.getViewport({ scale: PDF_RENDER_SCALE });
+        const autoRes = await autoReadPdfPageDimensions(page, PDF_RENDER_SCALE);
+        initialAuto[i] = autoRes;
+        const ratio = autoRes.detectedScale?.ratio ?? 100;
         pages[i] = {
           pageNumber: i,
           discipline: i === 1 ? 'Arsitektur' : i === 2 ? 'Struktur' : i === 3 ? 'MEP' : 'Jadwal/Tabel',
           label: `Halaman ${i}`,
-          calibration: null,
-          warnings: ['Skala belum dikalibrasi pada halaman ini.'],
+          calibration: buildAutoCalibrationLine(ratio, vp.width, vp.height),
+          warnings: autoRes.isLikelyScanned
+            ? ['Teks PDF tidak terbaca (kemungkinan hasil scan).']
+            : [],
         };
       }
+
+      setAutoResults(initialAuto);
       setPdfBinary(bytes);
-      setPdfDocumentMeta({
-        fileName: file.name,
-        pageCount: doc.numPages,
-        uploadedAt: new Date().toISOString(),
-        isDemoBlueprint: false,
-        pages,
-      });
+      setPdfDocumentMeta(
+        {
+          fileName: file.name,
+          pageCount: doc.numPages,
+          uploadedAt: new Date().toISOString(),
+          isDemoBlueprint: false,
+          pages,
+        },
+        true
+      );
       setSelectedPdfPage(1);
-      setZoom(1);
+      setZoom(0.85);
       setPan({ x: 0, y: 0 });
-      showToast(`PDF "${file.name}" dimuat (${doc.numPages} halaman).`, 'success');
+      const p1 = initialAuto[1];
+      if (p1?.detectedScale) setQuickScaleRatio(p1.detectedScale.ratio);
+      showToast(
+        `PDF "${file.name}" dimuat & dibaca otomatis: ${p1?.areas.length ?? 0} luas ruangan, ${p1?.lengths.length ?? 0} dimensi panjang${p1?.detectedScale ? ` (Skala ${p1.detectedScale.label})` : ' (Skala default 1:100)'}.`,
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'File PDF tidak dapat dibaca.', 'error');
     } finally {
@@ -621,8 +745,6 @@ export const PdfTakeoffPage: React.FC = () => {
     setMeasLabel('');
   };
 
-  const needsCalibration = !currentPageMeta.calibration && currentPageMeta.discipline !== 'Jadwal/Tabel';
-
   return (
     <div className="flex h-[calc(100vh-6rem)] flex-col gap-3">
       {/* Top Toolbar */}
@@ -650,7 +772,7 @@ export const PdfTakeoffPage: React.FC = () => {
             {(
               [
                 { id: 'table', label: 'Tabel / Teks', icon: ScanText },
-                { id: 'measure', label: 'Pengukuran Skala', icon: Ruler },
+                { id: 'measure', label: 'Baca & Ukur', icon: Ruler },
                 { id: 'counter', label: 'Counter Titik', icon: Crosshair },
               ] as const
             ).map((m) => {
@@ -672,6 +794,19 @@ export const PdfTakeoffPage: React.FC = () => {
               );
             })}
           </div>
+
+          {pdfDoc && (
+            <button
+              type="button"
+              disabled={isAutoReading}
+              onClick={() => runAutoReadPage(pdfDoc, selectedPdfPage, false)}
+              className="flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+              title="Pindai ulang skala, luas ruangan (m²), dan dimensi panjang (mm/m) dari halaman PDF ini"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {isAutoReading ? 'Membaca...' : 'Baca Dimensi'}
+            </button>
+          )}
 
           <button
             type="button"
@@ -708,27 +843,20 @@ export const PdfTakeoffPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Warning banner if not calibrated */}
-      {needsCalibration && mode === 'measure' && (
+      {/* Compact info banner only if page is likely scanned */}
+      {currentAuto?.isLikelyScanned && (
         <div className="flex items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
-              Halaman {selectedPdfPage} belum dikalibrasi. Tarik 1 garis referensi menggunakan tool <strong>Kalibrasi</strong> dan masukkan jarak asli (meter) sebelum mengukur Polyline/Polygon.
+              Teks dimensi tidak terdeteksi (kemungkinan PDF hasil scan). Pilih <strong>Skala</strong> cepat (1:50 / 1:100) di bawah atau gunakan upload <strong>CSV/JSON</strong>.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setTool('calibrate')}
-            className="shrink-0 rounded border border-amber-500/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100"
-          >
-            Kalibrasi Sekarang
-          </button>
         </div>
       )}
 
       {/* Main 3-column Studio */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[180px_1fr_320px]">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-[180px_1fr_340px]">
         {/* Left: Page Thumbnails */}
         <div className="flex flex-col overflow-hidden rounded-lg border border-zinc-800/90 bg-[#111114]">
           <div className="border-b border-zinc-800 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -739,6 +867,8 @@ export const PdfTakeoffPage: React.FC = () => {
               const pMeta = meta?.pages[pg];
               const active = pg === selectedPdfPage;
               const measCount = state.pdfMeasurements.filter((m) => m.pageNumber === pg).length;
+              const autoCount =
+                (autoResults[pg]?.areas.length ?? 0) + (autoResults[pg]?.lengths.length ?? 0);
               return (
                 <button
                   key={pg}
@@ -762,7 +892,7 @@ export const PdfTakeoffPage: React.FC = () => {
                     {pMeta?.discipline ?? 'Arsitektur'}
                   </div>
                   <div className="mt-1 flex items-center justify-between text-[9px] text-zinc-500">
-                    <span>{measCount} ukur</span>
+                    <span>{autoCount > 0 ? `${autoCount} terbaca` : `${measCount} ukur`}</span>
                     {pMeta?.calibration && (
                       <span className="tabular-nums">{pMeta.calibration.pixelsPerMeter.toFixed(0)} px/m</span>
                     )}
@@ -777,7 +907,7 @@ export const PdfTakeoffPage: React.FC = () => {
         <div className="relative flex min-h-[380px] flex-col overflow-hidden rounded-lg border border-zinc-800/90 bg-[#0c0c0f]">
           {/* Canvas sub-toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-[#111114] px-3 py-1.5 text-[11px]">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setTool('pan')}
@@ -787,13 +917,18 @@ export const PdfTakeoffPage: React.FC = () => {
               </button>
               {mode === 'measure' && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => { setDraftPoints([]); setTool('calibrate'); }}
-                    className={`flex items-center gap-1 rounded px-2 py-1 ${tool === 'calibrate' ? 'bg-amber-400 text-zinc-950 font-semibold' : 'text-zinc-400 hover:bg-zinc-800'}`}
+                  <select
+                    value={quickScaleRatio}
+                    onChange={(e) => handleApplyPresetScale(Number(e.target.value))}
+                    className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] font-medium tabular-nums text-zinc-200"
+                    title="Pilih skala gambar PDF secara instan (tanpa perlu tarik garis manual)"
                   >
-                    <Ruler className="h-3.5 w-3.5" /> Kalibrasi
-                  </button>
+                    {[25, 50, 75, 100, 125, 150, 200, 250].map((r) => (
+                      <option key={r} value={r}>
+                        Skala 1:{r}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     onClick={() => { setDraftPoints([]); setTool('polyline'); }}
@@ -808,6 +943,23 @@ export const PdfTakeoffPage: React.FC = () => {
                   >
                     <Pentagon className="h-3.5 w-3.5" /> Polygon (m²)
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => { setDraftPoints([]); setTool('calibrate'); }}
+                    className={`flex items-center gap-1 rounded px-2 py-1 ${tool === 'calibrate' ? 'bg-amber-400 text-zinc-950 font-semibold' : 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200'}`}
+                    title="Opsional: kalibrasi manual dengan menarik 1 garis referensi"
+                  >
+                    <Ruler className="h-3.5 w-3.5" /> Manual
+                  </button>
+                  {currentAuto && (currentAuto.areas.length > 0 || currentAuto.lengths.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAutoBadges((v) => !v)}
+                      className={`rounded px-2 py-1 text-[10px] font-medium ${showAutoBadges ? 'bg-zinc-800 text-zinc-100 border border-zinc-600' : 'text-zinc-500 hover:bg-zinc-800'}`}
+                    >
+                      {showAutoBadges ? 'Sorot Aktif' : 'Tampilkan Sorot'}
+                    </button>
+                  )}
                 </>
               )}
               {mode === 'counter' && (
@@ -997,6 +1149,29 @@ export const PdfTakeoffPage: React.FC = () => {
                     strokeWidth={1.5}
                   />
                 ))}
+
+                {/* Auto-detected PDF dimensions & room areas highlight markers */}
+                {showAutoBadges &&
+                  currentAuto &&
+                  [...currentAuto.areas, ...currentAuto.lengths].map((item) => {
+                    const isHighlighted = highlightedDimId === item.id;
+                    const color = item.kind === 'area' ? '#38bdf8' : '#a3e635';
+                    return (
+                      <g
+                        key={item.id}
+                        style={{ pointerEvents: 'none' }}
+                      >
+                        <circle
+                          cx={item.x}
+                          cy={item.y - 4}
+                          r={isHighlighted ? 14 : 5}
+                          fill={isHighlighted ? `${color}33` : `${color}22`}
+                          stroke={color}
+                          strokeWidth={isHighlighted ? 2.5 : 1.2}
+                        />
+                      </g>
+                    );
+                  })}
               </svg>
             </div>
 
@@ -1040,19 +1215,111 @@ export const PdfTakeoffPage: React.FC = () => {
         <div className="flex flex-col overflow-hidden rounded-lg border border-zinc-800/90 bg-[#111114]">
           <div className="border-b border-zinc-800 px-3.5 py-2.5">
             <div className="text-xs font-semibold text-zinc-100">
-              {mode === 'table' ? 'Ekstraksi Tabel & Teks' : 'Pengukuran & Mapping AHSP'}
+              {mode === 'table' ? 'Ekstraksi Tabel & Teks' : 'Dimensi & Mapping AHSP'}
             </div>
             <div className="mt-0.5 text-[10px] text-zinc-500">
               Hal. {selectedPdfPage} · {currentPageMeta.discipline}
-              {currentPageMeta.calibration
-                ? ` · ${currentPageMeta.calibration.pixelsPerMeter.toFixed(1)} px/m`
-                : ' · Belum dikalibrasi'}
+              {currentAuto?.detectedScale
+                ? ` · Skala otomatis ${currentAuto.detectedScale.label}`
+                : currentPageMeta.calibration
+                ? ` · Skala 1:${quickScaleRatio}`
+                : ' · Skala belum diatur'}
             </div>
           </div>
 
           <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
             {mode !== 'table' ? (
               <>
+                {/* Auto-Read Dimensions Section */}
+                {currentAuto && (currentAuto.areas.length > 0 || currentAuto.lengths.length > 0) && (
+                  <div className="space-y-2.5 rounded-md border border-zinc-700/80 bg-zinc-950/90 p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-100">
+                        <Sparkles className="h-3.5 w-3.5 text-zinc-300" />
+                        Terbaca Otomatis ({currentAuto.areas.length + currentAuto.lengths.length})
+                      </span>
+                      {currentAuto.areas.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleSaveAllAreasToVolume}
+                          className="rounded bg-zinc-100 px-2 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-white"
+                        >
+                          Simpan Semua Luas
+                        </button>
+                      )}
+                    </div>
+
+                    {currentAuto.areas.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-medium uppercase tracking-wider text-sky-400">
+                          Luas Ruangan ({currentAuto.areas.length})
+                        </div>
+                        <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                          {currentAuto.areas.map((item) => (
+                            <div
+                              key={item.id}
+                              onMouseEnter={() => setHighlightedDimId(item.id)}
+                              onMouseLeave={() => setHighlightedDimId(null)}
+                              className="flex items-center justify-between gap-2 rounded border border-zinc-800 bg-[#111114] px-2 py-1.5 text-[11px] hover:border-sky-500/50"
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-zinc-100">{item.label}</div>
+                                <div className="text-[9px] text-zinc-500">{item.rawText}</div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <span className="font-semibold tabular-nums text-sky-300">
+                                  {formatNumber(item.value, 2)} m²
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveDetectedToVolume(item, 'Draft')}
+                                  className="rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950"
+                                  title="Simpan ke Kalkulator Volume"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {currentAuto.lengths.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-medium uppercase tracking-wider text-lime-400">
+                          Dimensi Panjang ({currentAuto.lengths.length})
+                        </div>
+                        <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                          {currentAuto.lengths.map((item) => (
+                            <div
+                              key={item.id}
+                              onMouseEnter={() => setHighlightedDimId(item.id)}
+                              onMouseLeave={() => setHighlightedDimId(null)}
+                              className="flex items-center justify-between gap-2 rounded border border-zinc-800 bg-[#111114] px-2 py-1 text-[11px] hover:border-lime-500/50"
+                            >
+                              <span className="truncate text-zinc-300">{item.rawText}</span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <span className="font-semibold tabular-nums text-lime-300">
+                                  {formatNumber(item.value, 2)} m
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveDetectedToVolume(item, 'Draft')}
+                                  className="rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-300 hover:bg-zinc-100 hover:text-zinc-950"
+                                  title="Simpan ke Kalkulator Volume"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Active Draft Saver */}
                 {draftPoints.length > 0 && tool !== 'calibrate' && (
                   <div className="space-y-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
